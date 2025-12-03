@@ -1,123 +1,133 @@
 import { useEffect, useState } from "react";
-import jsPDF from "jspdf";
 
-export default function Bookings() {
+export default function MyBookings() {
   const [bookings, setBookings] = useState([]);
+  const token = localStorage.getItem("token");
 
+  // ------------------ Load All Bookings ------------------
   useEffect(() => {
-    const token = localStorage.getItem("token");
-
     fetch("http://127.0.0.1:8000/mybookings", {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then((res) => res.json())
-      .then((data) => setBookings(data.bookings || []));
+      .then((data) => setBookings(data.bookings || []))
+      .catch(() => alert("Failed to load bookings"));
   }, []);
 
-  // ----------------------------
-  // DOWNLOAD TICKET
-  // ----------------------------
-  const downloadTicket = (b) => {
-    const doc = new jsPDF();
+  // ------------------ Secure Cancel ------------------
+  const cancelBooking = async (id) => {
+    const username = prompt("Enter your username:");
+    const password = prompt("Enter your password:");
 
-    doc.setFontSize(22);
-    doc.text("✈ SkyWings Flight Ticket", 20, 20);
+    if (!username || !password) return alert("Cancellation aborted");
 
-    doc.setFontSize(14);
-    doc.text(`Passenger Name: ${localStorage.getItem("username")}`, 20, 40);
-    doc.text(`Flight: ${b.origin} → ${b.destination}`, 20, 55);
-    doc.text(`Departure Time: ${b.departure_time}`, 20, 70);
-    doc.text(`Arrival Time: ${b.arrival_time}`, 20, 85);
-    doc.text(`Seats Booked: ${b.seats_booked}`, 20, 100);
-    doc.text(`Price: ₹${b.price}`, 20, 115);
-    doc.text(`Booking Time: ${b.booking_time}`, 20, 130);
+    const form = new FormData();
+    form.append("username_input", username);
+    form.append("password", password);
 
-    doc.setFontSize(16);
-    doc.text("Thank you for booking with SkyWings! 💙", 20, 160);
+    const res = await fetch(`http://127.0.0.1:8000/securecancel/${id}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+    });
 
-    doc.save(`Ticket_${b.id}.pdf`);
+    if (!res.ok) {
+      alert("Cancellation failed");
+      return;
+    }
+
+    alert("Booking cancelled successfully");
+
+    // Update UI instantly
+    setBookings((prev) =>
+      prev.map((b) => (b.id === id ? { ...b, status: "CANCELLED" } : b))
+    );
   };
 
-  // ----------------------------
-  // VIEW TICKET (OPEN IN NEW TAB)
-  // ----------------------------
-const viewTicket = (b) => {
-  const doc = new jsPDF();
+  // ------------------ View Ticket PDF ------------------
+  const viewTicket = async (b) => {
+  try {
+    const res = await fetch(`http://127.0.0.1:8000/ticket/${b.id}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/pdf",
+      },
+    });
 
-  doc.setFontSize(22);
-  doc.text("✈ SkyWings Flight Ticket", 20, 20);
+    if (!res.ok) {
+      const text = await res.text();
+      alert("Ticket could not be loaded: " + text);
+      return;
+    }
 
-  doc.setFontSize(14);
-  doc.text(`Passenger: ${localStorage.getItem("username")}`, 20, 40);
-  doc.text(`Flight: ${b.origin} → ${b.destination}`, 20, 55);
-  doc.text(`Departure: ${b.departure_time}`, 20, 70);
-  doc.text(`Arrival: ${b.arrival_time}`, 20, 85);
-  doc.text(`Seats: ${b.seats_booked}`, 20, 100);
-  doc.text(`Price: ₹${b.price}`, 20, 115);
-  doc.text(`Booking Time: ${b.booking_time}`, 20, 130);
-
-  // FIX 🔥 - create blob manually
-  const pdfBlob = doc.output("blob");
-  const url = URL.createObjectURL(pdfBlob);
-
-  // Open clean PDF in new tab
-  const newWindow = window.open(url, "_blank");
-  if (newWindow) newWindow.focus();
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    window.open(url, "_blank");
+  } catch (error) {
+    alert("Error fetching ticket: " + error);
+  }
 };
+
 
 
   return (
     <div className="p-6 max-w-3xl mx-auto">
       <h1 className="text-3xl font-bold mb-6">My Bookings</h1>
 
-      {bookings.length === 0 ? (
-        <p className="text-gray-500 text-lg">You have no bookings yet.</p>
-      ) : (
-        <div className="space-y-4">
-          {bookings.map((b) => (
-            <div
-              key={b.id}
-              className="border p-5 rounded-lg shadow-md bg-white hover:shadow-xl transition"
-            >
-              <h2 className="text-xl font-semibold text-blue-700">
-                {b.origin} → {b.destination}
-              </h2>
-
-              <p className="text-gray-700 mt-1">
-                <strong>Departure:</strong> {b.departure_time}
-              </p>
-
-              <p className="text-gray-700">
-                <strong>Arrival:</strong> {b.arrival_time}
-              </p>
-
-              <p className="text-gray-700 mt-1">
-                <strong>Seats Booked:</strong> {b.seats_booked}
-              </p>
-
-              <p className="text-green-700 font-bold text-lg mt-3">
-                ₹{b.price}
-              </p>
-
-              <div className="mt-4 flex gap-3">
-                <button
-                  onClick={() => downloadTicket(b)}
-                  className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700"
-                >
-                  Download Ticket
-                </button>
-
-                <button
-                  onClick={() => viewTicket(b)}
-                  className="px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700"
-                >
-                  View Ticket
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
+      {bookings.length === 0 && (
+        <p className="text-gray-600 text-lg">You have no bookings yet.</p>
       )}
+
+      {bookings.map((b) => (
+        <div
+          key={b.id}
+          className="border p-5 rounded-lg shadow bg-white mb-5"
+        >
+          <h2 className="text-xl font-bold text-blue-700 mb-1">
+            {b.origin} → {b.destination}
+          </h2>
+
+          <p>PNR: <strong>{b.pnr}</strong></p>
+          <p>Departure: {b.departure_time}</p>
+          <p>Arrival: {b.arrival_time}</p>
+          <p>Seats Booked: {b.seats_booked}</p>
+
+          <p className="font-semibold text-green-700">
+            Price Paid: ₹{b.price * b.seats_booked}
+          </p>
+
+          <p className="mt-2">
+            Status:{" "}
+            <strong
+              className={
+                b.status === "CANCELLED" ? "text-red-600" : "text-green-600"
+              }
+            >
+              {b.status}
+            </strong>
+          </p>
+
+          <div className="flex gap-3 mt-4 flex-wrap">
+            {/* View Ticket Button */}
+            <button
+              onClick={() => viewTicket(b)}
+              className="bg-green-600 text-white px-4 py-2 rounded"
+            >
+              View Ticket
+            </button>
+
+            {/* Cancel Button (only if not cancelled) */}
+            {b.status !== "CANCELLED" && (
+              <button
+                onClick={() => cancelBooking(b.id)}
+                className="bg-red-600 text-white px-4 py-2 rounded"
+              >
+                Cancel Booking
+              </button>
+            )}
+          </div>
+        </div>
+      ))}
     </div>
   );
 }

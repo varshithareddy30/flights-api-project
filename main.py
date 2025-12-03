@@ -1,18 +1,19 @@
 from fastapi import FastAPI, Query, HTTPException, Form, Depends, Header
 import sqlite3
 import hashlib
-from jose import jwt, JWTError
+from jose import jwt
 from datetime import datetime, timedelta
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import letter
+import io
+import random
+import string
 
-app = FastAPI(title="Flight Booking API", version="6.0")
+app = FastAPI(title="Flight Booking API", version="8.1")
 
-# -----------------------------
-# CORS
-# -----------------------------
+# ------------------ CORS ------------------
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -21,274 +22,360 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# -----------------------------
-# Database
-# -----------------------------
+# ------------------ DB ------------------
 def get_db_connection():
-    conn = sqlite3.connect("flights.db")
+    conn = sqlite3.connect("flights.db", timeout=10, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
-# -----------------------------
-# Password Hashing
-# -----------------------------
+
+# ------------------ Password Hash ------------------
 def hash_password(password: str):
     return hashlib.sha256(password.encode()).hexdigest()
 
-# -----------------------------
-# JWT Config
-# -----------------------------
+# ------------------ JWT ------------------
 SECRET_KEY = "mysecretkey123"
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60
 
-# -----------------------------
-# Verify Token
-# -----------------------------
 def verify_token(authorization: str = Header(...)):
     try:
         scheme, token = authorization.split()
-
         if scheme.lower() != "bearer":
-            raise HTTPException(status_code=401, detail="Invalid token scheme")
-
+            raise HTTPException(status_code=401, detail="Invalid token format")
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        username = payload.get("sub")
-
-        if username is None:
-            raise HTTPException(status_code=401, detail="Invalid token payload")
-
-        return username
-
+        return payload.get("sub")
     except Exception:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
 
-# -----------------------------
-# Home Route
-# -----------------------------
+
+def safe_parse_time(t: str):
+    """
+    Accepts datetime strings like '2025-11-30 4:20' or '2025-11-30 04:20'
+    Returns a datetime object.
+    """
+    try:
+        return datetime.fromisoformat(t)
+    except Exception:
+        # Try to fix missing leading zero in hour (e.g. '4:20' -> '04:20')
+        try:
+            date, time = t.split(" ")
+            parts = time.split(":")
+            if len(parts[0]) == 1:
+                parts[0] = "0" + parts[0]
+            fixed_time = date + " " + ":".join(parts)
+            return datetime.fromisoformat(fixed_time)
+        except Exception:
+            # if still fails, raise ValueError
+            raise ValueError("Invalid datetime format")
+
+
+# ------------------ Dynamic Pricing Engine ------------------
+def calculate_dynamic_price(base_price, seats_left, total_seats, departure_time):
+    if total_seats <= 0:
+        total_seats = max(1, seats_left + 50)
+    seats_ratio = seats_left / total_seats
+
+    # ---- Seats Pressure Rules ----
+    if seats_ratio < 0.2:
+        seat_markup = base_price * 0.40   # +40%
+    elif seats_ratio < 0.5:
+        seat_markup = base_price * 0.20   # +20%
+    else:
+        seat_markup = 0
+
+    # ---- Time Pressure Rules ----
+    dep_time = safe_parse_time(departure_time)
+    hours_left = (dep_time - datetime.utcnow()).total_seconds() / 3600
+
+    if hours_left < 6:
+        time_markup = base_price * 0.50   # +50%
+    elif hours_left < 24:
+        time_markup = base_price * 0.25   # +25%
+    else:
+        time_markup = 0
+
+    # ---- Random simulated demand ----
+    demand_level = random.randint(1, 10)
+    demand_markup = base_price * (demand_level / 20)  # +5% to +50%
+
+    final_price = int(base_price + seat_markup + time_markup + demand_markup)
+    return final_price
+
+
+# ------------------ Routes ------------------
 @app.get("/")
 def home():
     return {"message": "Welcome to Flight Booking API ✈️"}
 
-# -----------------------------
-# Signup
-# -----------------------------
+
+# ------------------ Signup ------------------
 @app.post("/signup")
 def signup(username: str = Form(...), password: str = Form(...)):
     conn = get_db_connection()
-    cursor = conn.cursor()
-
-    hashed_pw = hash_password(password)
-
+    cur = conn.cursor()
     try:
-        cursor.execute("INSERT INTO users (username, password) VALUES (?, ?)", (username, hashed_pw))
+        cur.execute("INSERT INTO users (username, password) VALUES (?,?)",
+                    (username, hash_password(password)))
         conn.commit()
-    except sqlite3.IntegrityError:
+        return {"message": "Account created"}
+    except Exception:
+        raise HTTPException(status_code=400, detail="User already exists")
+    finally:
         conn.close()
-        raise HTTPException(status_code=400, detail="Username already exists")
 
-    conn.close()
-    return {"message": f"Account created successfully for '{username}'"}
 
-# -----------------------------
-# Login
-# -----------------------------
+# ------------------ Login ------------------
 @app.post("/login")
 def login(username: str = Form(...), password: str = Form(...)):
     conn = get_db_connection()
-    cursor = conn.cursor()
+    cur = conn.cursor()
 
-    hashed_pw = hash_password(password)
-
-    cursor.execute("SELECT * FROM users WHERE username = ? AND password = ?", (username, hashed_pw))
-    user = cursor.fetchone()
+    cur.execute("SELECT * FROM users WHERE username=? AND password=?",
+                (username, hash_password(password)))
+    user = cur.fetchone()
     conn.close()
 
-    if user is None:
+    if not user:
         raise HTTPException(status_code=401, detail="Invalid username or password")
 
-    expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    payload = {"sub": username, "exp": expire}
+    payload = {"sub": username, "exp": datetime.utcnow() + timedelta(hours=1)}
     token = jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
-    return {"access_token": token, "token_type": "bearer"}
+    return {"access_token": token, "username": username}
 
-# -----------------------------
-# Get Flights
-# -----------------------------
+
+# ------------------ Get All Flights (with Dynamic Price) ------------------
 @app.get("/flights")
-def get_flights(
-    origin: str | None = Query(None),
-    destination: str | None = Query(None),
-    sort_by: str | None = Query(None),
-):
+def flights():
     conn = get_db_connection()
-    cursor = conn.cursor()
-
-    query = "SELECT * FROM flights WHERE 1=1"
-    params = []
-
-    if origin:
-        query += " AND LOWER(origin) = LOWER(?)"
-        params.append(origin)
-    if destination:
-        query += " AND LOWER(destination) = LOWER(?)"
-        params.append(destination)
-
-    if sort_by == "price":
-        query += " ORDER BY price ASC"
-    elif sort_by == "time":
-        query += " ORDER BY departure_time ASC"
-
-    cursor.execute(query, params)
-    flights = cursor.fetchall()
+    rows = conn.execute("SELECT * FROM flights").fetchall()
     conn.close()
 
-    if not flights:
-        raise HTTPException(status_code=404, detail="No flights found")
+    flights_list = []
 
-    return {"flights": [dict(f) for f in flights]}
+    for f in rows:
+        total_seats_estimated = f["seats_available"] + 50  # assume original seats
+        dynamic_price = calculate_dynamic_price(
+            f["price"],
+            f["seats_available"],
+            total_seats_estimated,
+            f["departure_time"]
+        )
 
-# -----------------------------
-# Get Flight By ID
-# -----------------------------
+        flight_data = dict(f)
+        flight_data["dynamic_price"] = dynamic_price
+        flights_list.append(flight_data)
+
+    return {"flights": flights_list}
+
+
+# ------------------ Get single flight (NEW) ------------------
 @app.get("/flights/{flight_id}")
-def get_flight(flight_id: int):
+def get_single_flight(flight_id: int):
     conn = get_db_connection()
-    cursor = conn.cursor()
-
-    cursor.execute("SELECT * FROM flights WHERE id = ?", (flight_id,))
-    row = cursor.fetchone()
+    flight = conn.execute("SELECT * FROM flights WHERE id = ?", (flight_id,)).fetchone()
     conn.close()
-
-    if row is None:
-        raise HTTPException(status_code=404, detail="Flight not found")
-
-    return dict(row)
-
-# -----------------------------
-# Book Flight
-# -----------------------------
-@app.post("/book")
-def book_flight(
-    flight_id: int = Form(...),
-    seats_requested: int = Form(...),
-    username: str = Depends(verify_token),
-):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-
-    cursor.execute("SELECT * FROM flights WHERE id = ?", (flight_id,))
-    flight = cursor.fetchone()
 
     if not flight:
-        conn.close()
         raise HTTPException(status_code=404, detail="Flight not found")
 
-    available = flight["seats_available"]
+    total_seats_estimated = flight["seats_available"] + 50
+    dynamic_price = calculate_dynamic_price(
+        flight["price"],
+        flight["seats_available"],
+        total_seats_estimated,
+        flight["departure_time"]
+    )
 
-    if available < seats_requested:
+    result = dict(flight)
+    result["dynamic_price"] = dynamic_price
+    return result
+
+
+# ------------------ Book Flight ------------------
+@app.post("/book")
+def book(
+    flight_id: int = Form(...),
+    seats_requested: int = Form(...),
+    seat_numbers: str = Form(None),
+    username: str = Depends(verify_token)
+):
+    try:
+        conn = get_db_connection()
+        c = conn.cursor()
+
+        c.execute("BEGIN IMMEDIATE")
+
+        f = c.execute("SELECT * FROM flights WHERE id=?", (flight_id,)).fetchone()
+
+        if not f:
+            conn.close()
+            raise HTTPException(404, "Flight not found")
+
+        if f["seats_available"] < seats_requested:
+            conn.close()
+            raise HTTPException(400, "Not enough seats")
+
+        # If no seat_numbers sent → auto assign
+        if seat_numbers is None:
+            seat_numbers = ",".join([f"S{i}" for i in range(1, seats_requested + 1)])
+
+        new_seats = f["seats_available"] - seats_requested
+
+        c.execute(
+            "UPDATE flights SET seats_available=? WHERE id=?",
+            (new_seats, flight_id)
+        )
+
+        pnr = "PNR-" + "".join(random.choices(string.ascii_uppercase + string.digits, k=6))
+        booking_time = datetime.utcnow().isoformat()
+
+        c.execute("""
+            INSERT INTO bookings 
+            (username, flight_id, seats_booked, seat_numbers, booking_time, pnr, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (username, flight_id, seats_requested, seat_numbers, booking_time, pnr, "CONFIRMED"))
+
+        conn.commit()
         conn.close()
-        raise HTTPException(status_code=400, detail="Not enough seats available")
 
-    new_count = available - seats_requested
+        return {"message": "Booked successfully", "pnr": pnr}
 
-    cursor.execute(
-        "UPDATE flights SET seats_available = ? WHERE id = ?",
-        (new_count, flight_id),
-    )
+    except Exception as e:
+        raise HTTPException(500, f"Database error: {e}")
 
-    booking_time = datetime.utcnow().isoformat()
 
-    cursor.execute(
-        """
-        INSERT INTO bookings (username, flight_id, seats_booked, booking_time)
-        VALUES (?, ?, ?, ?)
-        """,
-        (username, flight_id, seats_requested, booking_time),
-    )
 
-    conn.commit()
-    conn.close()
 
-    return {"message": "Booking successful"}
-
-# -----------------------------
-# User Bookings
-# -----------------------------
+# ------------------ My Bookings ------------------
 @app.get("/mybookings")
-def my_bookings(username: str = Depends(verify_token)):
+def mybookings(username: str = Depends(verify_token)):
     conn = get_db_connection()
-    cursor = conn.cursor()
-
-    cursor.execute(
-        """
-        SELECT b.id, b.flight_id, f.origin, f.destination,
-               f.departure_time, f.arrival_time,
-               b.seats_booked, b.booking_time, f.price
+    rows = conn.execute("""
+        SELECT 
+            b.id,
+            b.pnr,
+            b.status,
+            f.origin,
+            f.destination,
+            f.departure_time,
+            f.arrival_time,
+            b.seats_booked,
+            f.price,
+            b.booking_time
         FROM bookings b
         JOIN flights f ON b.flight_id = f.id
         WHERE b.username = ?
         ORDER BY b.id DESC
-        """,
-        (username,),
-    )
+    """, (username,)).fetchall()
 
-    rows = cursor.fetchall()
     conn.close()
-
     return {"bookings": [dict(r) for r in rows]}
 
-# -----------------------------
-# Generate PDF Ticket
-# -----------------------------
-@app.get("/ticket/{booking_id}")
-def download_ticket(booking_id: int, username: str = Depends(verify_token)):
-    from reportlab.pdfgen import canvas
-    from reportlab.lib.pagesizes import letter
-    from reportlab.lib.units import inch
-    import io
+
+# ------------------ Secure Cancel (Username + Password) ------------------
+@app.post("/securecancel/{booking_id}")
+def secure_cancel(
+    booking_id: int,
+    username_input: str = Form(...),
+    password: str = Form(...),
+    username: str = Depends(verify_token)
+):
+    # Username validation
+    if username_input != username:
+        raise HTTPException(status_code=401, detail="Incorrect username")
 
     conn = get_db_connection()
-    cursor = conn.cursor()
+    c = conn.cursor()
 
-    cursor.execute("""
-        SELECT b.id, b.flight_id, f.origin, f.destination,
-               f.departure_time, f.arrival_time,
-               b.seats_booked, b.booking_time, f.price
-        FROM bookings b
-        JOIN flights f ON b.flight_id = f.id
-        WHERE b.id = ? AND b.username = ?
-    """, (booking_id, username))
+    # Password validation
+    c.execute("SELECT * FROM users WHERE username=? AND password=?",
+              (username, hash_password(password)))
+    user = c.fetchone()
 
-    row = cursor.fetchone()
-    conn.close()
+    if not user:
+        conn.close()
+        raise HTTPException(status_code=401, detail="Incorrect password")
 
-    if not row:
+    # Booking check
+    c.execute("SELECT * FROM bookings WHERE id=? AND username=?", (booking_id, username))
+    booking = c.fetchone()
+
+    if not booking:
+        conn.close()
         raise HTTPException(status_code=404, detail="Booking not found")
 
-    buffer = io.BytesIO()
-    pdf = canvas.Canvas(buffer, pagesize=letter)
+    if booking["status"] == "CANCELLED":
+        conn.close()
+        raise HTTPException(status_code=400, detail="Booking already cancelled")
 
-    pdf.setFont("Helvetica-Bold", 20)
-    pdf.drawString(100, 750, "✈ Flight Ticket")
+    # Restore seats
+    c.execute("SELECT * FROM flights WHERE id=?", (booking["flight_id"],))
+    flight = c.fetchone()
 
-    pdf.setFont("Helvetica", 12)
-    y = 720
+    c.execute("UPDATE flights SET seats_available=? WHERE id=?",
+              (flight["seats_available"] + booking["seats_booked"], flight["id"]))
 
-    pdf.drawString(100, y, f"Passenger: {username}"); y -= 20
-    pdf.drawString(100, y, f"From: {row['origin']}"); y -= 20
-    pdf.drawString(100, y, f"To: {row['destination']}"); y -= 20
-    pdf.drawString(100, y, f"Departure: {row['departure_time']}"); y -= 20
-    pdf.drawString(100, y, f"Arrival: {row['arrival_time']}"); y -= 20
-    pdf.drawString(100, y, f"Seats: {row['seats_booked']}"); y -= 20
-    pdf.drawString(100, y, f"Price: ₹{row['price']}"); y -= 20
-    pdf.drawString(100, y, f"Booking Time: {row['booking_time']}")
+    # Mark cancelled
+    c.execute("UPDATE bookings SET status='CANCELLED' WHERE id=?", (booking_id,))
 
-    pdf.showPage()
-    pdf.save()
+    conn.commit()
+    conn.close()
 
-    buffer.seek(0)
+    return {"message": "Booking cancelled securely"}
 
-    return StreamingResponse(buffer, media_type="application/pdf",
-        headers={"Content-Disposition": f"attachment; filename=ticket_{booking_id}.pdf"})
+
+# ------------------ Ticket PDF ------------------
+@app.get("/ticket/{bid}")
+def ticket(bid: int, username: str = Depends(verify_token)):
+
+    conn = get_db_connection()
+    r = conn.execute("""
+        SELECT f.*, b.* FROM bookings b
+        JOIN flights f ON b.flight_id = f.id
+        WHERE b.id=? AND b.username=?
+    """, (bid, username)).fetchone()
+    conn.close()
+
+    if not r:
+        raise HTTPException(404, detail="Ticket not found")
+
+    try:
+        buffer = io.BytesIO()
+        pdf = canvas.Canvas(buffer, pagesize=letter)
+
+        pdf.setFont("Helvetica-Bold", 24)
+        pdf.drawCentredString(300, 780, "SkyWings Airlines ✈️")
+
+        pdf.setFont("Helvetica-Bold", 16)
+        pdf.drawCentredString(300, 750, "Flight Ticket")
+
+        pdf.setFont("Helvetica", 12)
+        y = 700
+
+        pdf.drawString(60, y, f"Passenger: {username}"); y -= 25
+        pdf.drawString(60, y, f"PNR: {r['pnr']}"); y -= 25
+        pdf.drawString(60, y, f"From: {r['origin']}"); y -= 25
+        pdf.drawString(60, y, f"To: {r['destination']}"); y -= 25
+        pdf.drawString(60, y, f"Departure: {r['departure_time']}"); y -= 25
+        pdf.drawString(60, y, f"Arrival: {r['arrival_time']}"); y -= 25
+        pdf.drawString(60, y, f"Seats: {r['seats_booked']}"); y -= 25
+
+        pdf.setFont("Helvetica-Bold", 14)
+        pdf.drawCentredString(300, y, "Thank you for choosing SkyWings 💙")
+
+        pdf.save()
+        buffer.seek(0)
+
+        return StreamingResponse(
+            buffer,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"inline; filename=ticket_{bid}.pdf",
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Headers": "Authorization",
+            }
+        )
+    except Exception as e:
+        raise HTTPException(500, detail=f"PDF generation failed: {str(e)}")
+

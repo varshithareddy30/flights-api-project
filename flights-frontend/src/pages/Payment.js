@@ -5,7 +5,8 @@ export default function Payment() {
   const navigate = useNavigate();
   const location = useLocation();
 
-  // All hooks MUST be at the top
+  const { flightId, seats, totalPrice } = location.state || {};
+
   const [payment, setPayment] = useState({
     cardNumber: "",
     cardHolder: "",
@@ -14,39 +15,42 @@ export default function Payment() {
     method: "Credit Card",
   });
 
+  const [showPlane, setShowPlane] = useState(false);
   const [error, setError] = useState("");
-
-  // If user reached here directly → show error UI
-  const invalidAccess = !location.state;
-
-  // Only read flightId + passenger if location.state exists
-  const flightId = !invalidAccess ? location.state.flightId : null;
-  const passenger = !invalidAccess ? location.state.passenger : null;
 
   const updateField = (key, value) => {
     setPayment({ ...payment, [key]: value });
   };
 
-  const validatePayment = () => {
+  const submitPayment = async () => {
+    if (!flightId || !seats) {
+      alert("Invalid session. Please select a flight again.");
+      navigate("/flights");
+      return;
+    }
+
     if (
       payment.cardNumber.length !== 16 ||
       payment.cvv.length !== 3 ||
       payment.cardHolder.trim() === "" ||
       payment.expiry.trim() === ""
     ) {
-      setError("⚠ Please fill all payment details correctly.");
-      return false;
+      setError("Please enter valid payment details.");
+      return;
     }
-    return true;
-  };
 
-  const submit = async () => {
-    if (!validatePayment()) return;
+    setShowPlane(true);
 
+    setTimeout(async () => {
+  try {
     const token = localStorage.getItem("token");
+
     const fd = new FormData();
     fd.append("flight_id", flightId);
-    fd.append("seats_requested", 1);
+    fd.append("seats_requested", seats);
+
+    // ADD THIS — IMPORTANT
+    fd.append("seat_numbers", seats.toString());
 
     const res = await fetch("http://127.0.0.1:8000/book", {
       method: "POST",
@@ -56,89 +60,68 @@ export default function Payment() {
 
     const data = await res.json();
 
-    if (!res.ok) {
-      setError(data.detail);
-      return;
-    }
 
-    alert("🎉 Payment successful! Booking confirmed.");
-    navigate("/bookings");
+        if (!res.ok) {
+          alert(data.detail || "Booking failed");
+          setShowPlane(false);
+          return;
+        }
+        
+
+        alert("Booking successful!");
+        navigate("/bookings");
+
+      } catch (err) {
+        console.error("BOOK ERROR:", err);
+        alert("Unexpected error while booking.");
+      }
+
+    }, 2000);
   };
 
-  // ----------- UI --------------
-
-  if (invalidAccess) {
-    return (
-      <div className="p-6">
-        <h2 className="text-red-600 text-xl font-bold">
-          Invalid Access — No booking details found.
-        </h2>
-      </div>
-    );
-  }
-
   return (
-    <div className="p-6 max-w-lg mx-auto">
-      <h1 className="text-3xl font-bold mb-5 text-blue-700">Payment</h1>
-
-      <div className="bg-gray-100 p-4 rounded-md mb-5">
-        <p><strong>Passenger:</strong> {passenger.name}</p>
-        <p><strong>Flight ID:</strong> {flightId}</p>
-      </div>
-
-      {error && (
-        <p className="text-red-600 bg-red-100 p-2 rounded mb-3">{error}</p>
+    <div className="p-6 max-w-lg mx-auto text-center">
+      {showPlane && (
+        <div className="fixed inset-0 bg-white flex items-center justify-center z-50">
+          <p className="text-lg font-bold animate-pulse">Processing payment...</p>
+        </div>
       )}
 
-      <label className="font-medium">Payment Method</label>
-      <select
-        className="border p-2 w-full mb-3 rounded"
-        onChange={(e) => updateField("method", e.target.value)}
-      >
-        <option>Credit Card</option>
-        <option>Debit Card</option>
-        <option>UPI</option>
-      </select>
+      <h1 className="text-2xl font-bold mb-4">Secure Payment</h1>
 
-      <label className="font-medium">Card Holder Name</label>
+      <p className="mb-3 font-semibold text-lg">Total Amount: ₹{totalPrice}</p>
+
+      {error && <p className="text-red-600">{error}</p>}
+
       <input
-        className="border p-2 w-full mb-3 rounded"
-        placeholder="John Doe"
+        className="border p-2 w-full mb-3"
+        placeholder="Card Holder Name"
         onChange={(e) => updateField("cardHolder", e.target.value)}
       />
 
-      <label className="font-medium">Card Number</label>
       <input
-        className="border p-2 w-full mb-3 rounded"
-        placeholder="16-digit card number"
+        className="border p-2 w-full mb-3"
+        placeholder="Card Number"
         maxLength={16}
         onChange={(e) => updateField("cardNumber", e.target.value)}
       />
 
-      <div className="flex gap-3">
-        <div className="w-1/2">
-          <label className="font-medium">Expiry</label>
-          <input
-            className="border p-2 w-full mb-3 rounded"
-            placeholder="MM/YY"
-            onChange={(e) => updateField("expiry", e.target.value)}
-          />
-        </div>
+      <input
+        className="border p-2 w-full mb-3"
+        placeholder="Expiry (MM/YY)"
+        onChange={(e) => updateField("expiry", e.target.value)}
+      />
 
-        <div className="w-1/2">
-          <label className="font-medium">CVV</label>
-          <input
-            className="border p-2 w-full mb-3 rounded"
-            placeholder="123"
-            maxLength={3}
-            onChange={(e) => updateField("cvv", e.target.value)}
-          />
-        </div>
-      </div>
+      <input
+        className="border p-2 w-full mb-3"
+        placeholder="CVV"
+        maxLength={3}
+        onChange={(e) => updateField("cvv", e.target.value)}
+      />
 
       <button
-        className="bg-green-600 text-white p-3 w-full rounded-md text-lg hover:bg-green-700"
-        onClick={submit}
+        className="bg-green-600 text-white p-2 w-full rounded"
+        onClick={submitPayment}
       >
         Pay & Confirm Booking
       </button>
